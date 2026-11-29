@@ -4,7 +4,6 @@ package stubbing
 import org.mockito.internal.stubbing.answers.ScalaThrowsException
 import org.mockito.internal.{ ValueClassExtractor, ValueClassWrapper }
 import org.mockito.invocation.InvocationOnMock
-import org.objenesis.ObjenesisStd
 
 import scala.reflect.ClassTag
 
@@ -25,7 +24,7 @@ abstract class ScalaBaseStubbing[T: ValueClassExtractor] {
         os andThenThrow t
       }
 
-  protected def _thenThrow[E <: Throwable: ClassTag]: ScalaOngoingStubbing[T] = thenThrow((new ObjenesisStd).newInstance(clazz))
+  protected def _thenThrow[E <: Throwable: ClassTag]: ScalaOngoingStubbing[T] = delegate thenAnswer ScalaThrowsException[E]
 
   protected def _thenCallRealMethod(): ScalaOngoingStubbing[T] = delegate.thenCallRealMethod()
 

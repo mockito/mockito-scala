@@ -43,6 +43,24 @@ trait ImplicitConversionReturns {
   def getWrapped: WrappedValue
 }
 
+trait PolymorphicFactoryReturns {
+  def items(): Seq[String]
+  def tags(): Set[String]
+  def entries(): Map[String, Int]
+  def find(): java.util.Optional[String]
+  def run(): java.util.concurrent.CompletableFuture[Void]
+  def swapped(): Map[String, Int]
+  def either(): Either[String, Int]
+  def box(): Box[String]
+  def javaList(): java.util.List[String]
+}
+
+object PolymorphicFactories {
+  def emptySwappedMap[V, K]: Map[K, V]        = Map.empty[K, V]
+  def rightEither[B](b: B): Either[String, B] = Right(b)
+  def emptyBox[A]: Box[A]                     = Box(None)
+}
+
 class IdiomaticStubbingTest extends AnyWordSpec with Matchers with ArgumentMatchersSugar with IdiomaticMockitoTestSetup with IdiomaticStubbing {
 
   forAll(scenarios) { (testDouble, orgDouble, foo) =>
@@ -634,6 +652,73 @@ class IdiomaticStubbingTest extends AnyWordSpec with Matchers with ArgumentMatch
       "val m = mock[ImplicitConversionReturns]; m.getWrapped shouldReturn \"unconverted\"" shouldNot typeCheck
       "val m = mock[ImplicitConversionReturns]; m.getBox shouldReturn Some(\"unconverted\")" shouldNot typeCheck
       "val m = mock[ImplicitConversionReturns]; m.getWrapped.shouldReturn(\"unconverted\", 42)" shouldNot typeCheck
+    }
+
+    "infer type arguments for polymorphic return values from the stubbed return type" in {
+      import java.util.{ Arrays, Collections, Optional }
+      import java.util.concurrent.CompletableFuture
+
+      val m  = mock[PolymorphicFactoryReturns]
+      val ex = new RuntimeException("boom")
+
+      m.items() shouldReturn Seq.empty
+      m.tags() mustReturn Set.empty
+      m.entries() returns Map.empty
+      m.find() shouldReturn Optional.empty()
+      m.run() shouldReturn CompletableFuture.failedFuture(ex)
+      m.swapped() shouldReturn PolymorphicFactories.emptySwappedMap
+      m.either() shouldReturn PolymorphicFactories.rightEither(42)
+      m.box() shouldReturn PolymorphicFactories.emptyBox
+      m.javaList() shouldReturn Collections.emptyList()
+
+      m.items() shouldBe Seq.empty[String]
+      m.tags() shouldBe Set.empty[String]
+      m.entries() shouldBe Map.empty[String, Int]
+      m.find() shouldBe Optional.empty[String]()
+      m.run().isCompletedExceptionally shouldBe true
+      m.swapped() shouldBe Map.empty[String, Int]
+      m.either() shouldBe Right(42)
+      m.box() shouldBe Box(None)
+      m.javaList() shouldBe Collections.emptyList[String]()
+
+      m.items() shouldReturn List.empty
+      m.items() shouldBe List.empty[String]
+
+      m.javaList() shouldReturn Arrays.asList()
+      m.javaList() shouldBe Arrays.asList[String]()
+
+      m.run() shouldReturn CompletableFuture.completedFuture(null)
+      m.run().get() shouldBe null
+    }
+
+    "infer type arguments for polymorphic return values in varargs and chained stubbing" in {
+      import java.util.Optional
+
+      val m = mock[PolymorphicFactoryReturns]
+      m.tags().shouldReturn(Set("a"), Set.empty) andThen Set("b")
+      m.entries().returns(Map.empty) andThen Map("k" -> 1)
+      m.find().shouldReturn(Optional.empty(), Optional.of("x")) andThen Optional.of("y")
+
+      m.tags() shouldBe Set("a")
+      m.tags() shouldBe Set.empty[String]
+      m.tags() shouldBe Set("b")
+
+      m.entries() shouldBe Map.empty[String, Int]
+      m.entries() shouldBe Map("k" -> 1)
+
+      m.find() shouldBe Optional.empty[String]()
+      m.find() shouldBe Optional.of("x")
+      m.find() shouldBe Optional.of("y")
+    }
+
+    "reject polymorphic return values whose inferred or explicit type arguments are incompatible" in {
+      "val m = mock[PolymorphicFactoryReturns]; m.tags() shouldReturn Set(1)" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.tags() shouldReturn Set.empty[Int]" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.tags() shouldReturn Set.empty[Nothing]" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.tags() shouldReturn ((_: String) => true)" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.items() shouldReturn Seq(1)" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.items() shouldReturn { case 0 => \"a\" }" shouldNot typeCheck
+      "val m = mock[PolymorphicFactoryReturns]; m.tags() shouldReturn Option.empty" shouldNot typeCheck
     }
 
     "stub a map" in {

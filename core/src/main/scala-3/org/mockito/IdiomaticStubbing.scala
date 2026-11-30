@@ -45,20 +45,23 @@ trait IdiomaticStubbing extends IdiomaticStubbingRuntime {
   // More specific overloads for methods that return a function: they give a placeholder-lambda value
   // (e.g. `shouldReturn(_.toString)`) its expected type, which the generic `[V]` overload cannot infer.
   extension [I, O](inline stubbing: I => O) {
-    transparent inline def shouldReturn(value: I => O, values: (I => O)*): ScalaOngoingStubbing[?] = WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
-    transparent inline def mustReturn(value: I => O, values: (I => O)*): ScalaOngoingStubbing[?]   = WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
-    transparent inline def returns(value: I => O, values: (I => O)*): ScalaOngoingStubbing[?]      = WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
+    transparent inline def shouldReturn(inline value: I => O, inline values: (I => O)*): ScalaOngoingStubbing[?] =
+      WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
+    transparent inline def mustReturn(inline value: I => O, inline values: (I => O)*): ScalaOngoingStubbing[?] =
+      WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
+    transparent inline def returns(inline value: I => O, inline values: (I => O)*): ScalaOngoingStubbing[?] =
+      WhenMacro.returnsValue[I => O, I => O](stubbing, value, values*)
   }
 
   // `PartialFunction` is a subtype of `Function1`, so without this more specific overload the one above
   // would widen a `{ case ... }` value to a total function, elaborating it as a plain lambda that then
   // fails with a `ClassCastException` when the (partial-function-returning) mock is invoked.
   extension [I, O](inline stubbing: PartialFunction[I, O]) {
-    transparent inline def shouldReturn(value: PartialFunction[I, O], values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
+    transparent inline def shouldReturn(inline value: PartialFunction[I, O], inline values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
       WhenMacro.returnsValue[PartialFunction[I, O], PartialFunction[I, O]](stubbing, value, values*)
-    transparent inline def mustReturn(value: PartialFunction[I, O], values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
+    transparent inline def mustReturn(inline value: PartialFunction[I, O], inline values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
       WhenMacro.returnsValue[PartialFunction[I, O], PartialFunction[I, O]](stubbing, value, values*)
-    transparent inline def returns(value: PartialFunction[I, O], values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
+    transparent inline def returns(inline value: PartialFunction[I, O], inline values: PartialFunction[I, O]*): ScalaOngoingStubbing[?] =
       WhenMacro.returnsValue[PartialFunction[I, O], PartialFunction[I, O]](stubbing, value, values*)
   }
 

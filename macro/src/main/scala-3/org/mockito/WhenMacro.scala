@@ -70,8 +70,6 @@ object WhenMacro {
   def returnsValueMacro[T: Type, V: Type](stubbing: Expr[T], value: Expr[V], values: Expr[Seq[V]])(using Quotes): Expr[ScalaOngoingStubbing[?]] = {
     import quotes.reflect.*
     val transformed = doTransformInvocation(stubbing)
-    val tT          = TypeRepr.of[T].widen.dealias
-    val tV          = TypeRepr.of[V].widen.dealias
 
     def stripSyntheticTyped(t: Term): Term = t match {
       case Inlined(call, bindings, body) => Inlined(call, bindings, stripSyntheticTyped(body))
@@ -86,6 +84,50 @@ object WhenMacro {
       case other                     => other
     }
 
+    def typeParamVariances(tycon: TypeRepr, arity: Int): List[Int] = {
+      val tparams = tycon.typeSymbol.declaredTypes.filter(_.isTypeParam)
+      if (tparams.length == arity)
+        tparams.map { tp =>
+          if (tp.flags.is(Flags.Covariant)) 1
+          else if (tp.flags.is(Flags.Contravariant)) -1
+          else 0
+        }
+      else List.fill(arity)(0)
+    }
+
+    // Treats `Any`/`Nothing` positions in the target `t` as wildcards, so a polymorphic method whose
+    // type parameter defaulted to `Any` accepts a more specific value, while respecting type parameter
+    // variance so concrete invariant targets (e.g. `Set[String]` vs `Set[Nothing]`) do not trigger
+    // downcast stubbing.
+    def compatible(t: TypeRepr, v: TypeRepr): Boolean = {
+      def sameTyconCompatible(t1: TypeRepr, v1: TypeRepr, variance: Int): Boolean =
+        if (variance == 1) compatible(t1, v1)
+        else if (variance == -1) (t1 <:< v1) || (t1 =:= TypeRepr.of[Any]) || (t1 =:= TypeRepr.of[Nothing])
+        else (t1 =:= v1) || (t1 =:= TypeRepr.of[Any]) || (t1 =:= TypeRepr.of[Nothing]) || sameStructure(t1, v1)
+
+      def sameStructure(t1: TypeRepr, v1: TypeRepr): Boolean =
+        (t1.dealias, v1.dealias) match {
+          case (AppliedType(c1, a1), AppliedType(c2, a2)) if c1 =:= c2 && a1.length == a2.length =>
+            a1.lazyZip(a2).lazyZip(typeParamVariances(c1, a1.length)).forall((x, y, variance) => sameTyconCompatible(x, y, variance))
+          case _ => false
+        }
+
+      (v <:< t) || (t =:= TypeRepr.of[Any]) || (t =:= TypeRepr.of[Nothing]) || sameStructure(t, v)
+    }
+
+    // Use the actual stubbing expression's type if the caller matched a wider overload
+    // (e.g. `Set[String]` / `Seq[String]` / `Map[K, V]` matching the `I => O` / `PartialFunction[I, O]` overload).
+    val paramT       = TypeRepr.of[T].widen.dealias
+    val actualStubT  = rawTerm(stubbing.asTerm).tpe.widen.dealias
+    val tT           = if (actualStubT <:< paramT) actualStubT else paramT
+    val paramV       = TypeRepr.of[V].widen.dealias
+    val actualFirstV = rawTerm(value.asTerm).tpe.widen.dealias
+    val tV           =
+      if (actualStubT <:< paramT && !(paramT <:< actualStubT)) {
+        val restArgTypes = Varargs.unapply(values).getOrElse(Nil).toList.map(e => rawTerm(e.asTerm).tpe.widen.dealias)
+        (actualFirstV :: restArgTypes).find(t => !(t <:< tT) && compatible(tT, t)).getOrElse(actualFirstV)
+      } else paramV
+
     def inTargetRange(n: Int): Boolean = tT.typeSymbol.fullName match {
       case "scala.Byte"  => n >= Byte.MinValue && n <= Byte.MaxValue
       case "scala.Short" => n >= Short.MinValue && n <= Short.MaxValue
@@ -93,17 +135,228 @@ object WhenMacro {
       case _             => false
     }
 
-    // Treats `Any`/`Nothing` positions in the target as wildcards, so a polymorphic method whose
-    // type parameter defaulted to `Any` accepts a more specific value, while genuinely unrelated
-    // types (e.g. `Int` vs `String`) are rejected.
-    def compatible(t: TypeRepr, v: TypeRepr): Boolean =
-      (v <:< t) || (t =:= TypeRepr.of[Any]) || (t =:= TypeRepr.of[Nothing]) || {
-        (t, v) match {
-          case (AppliedType(c1, a1), AppliedType(c2, a2)) if c1 =:= c2 && a1.length == a2.length =>
-            a1.zip(a2).forall((x, y) => compatible(x, y))
-          case _ => false
+    def isDefaultedTypeArg(tpt: TypeTree): Boolean = {
+      val synthetic = tpt match {
+        case _: Inferred => true
+        case _           => tpt.pos.start == tpt.pos.end
+      }
+      val raw = tpt.tpe
+      val t   = raw.dealias
+      synthetic && (
+        (t =:= TypeRepr.of[Any]) ||
+          (t =:= TypeRepr.of[Nothing]) ||
+          (t =:= TypeRepr.of[Object]) ||
+          (t =:= TypeRepr.of[Null]) ||
+          raw.typeSymbol.name == "<FromJavaObject>"
+      )
+    }
+
+    def substitutePolyParams(t: TypeRepr, poly: PolyType, args: List[TypeRepr]): TypeRepr = t match {
+      case pr: ParamRef if pr.binder == poly => args(pr.paramNum)
+      case AppliedType(tycon, targs)         => substitutePolyParams(tycon, poly, args).appliedTo(targs.map(substitutePolyParams(_, poly, args)))
+      case AndType(left, right)              => AndType(substitutePolyParams(left, poly, args), substitutePolyParams(right, poly, args))
+      case OrType(left, right)               => OrType(substitutePolyParams(left, poly, args), substitutePolyParams(right, poly, args))
+      case TypeBounds(lo, hi)                => TypeBounds(substitutePolyParams(lo, poly, args), substitutePolyParams(hi, poly, args))
+      case ByNameType(underlying)            => ByNameType(substitutePolyParams(underlying, poly, args))
+      case AnnotatedType(underlying, annot)  => AnnotatedType(substitutePolyParams(underlying, poly, args), annot)
+      case other                             => other
+    }
+
+    def mentionsPoly(t: TypeRepr, poly: PolyType): Boolean = t match {
+      case pr: ParamRef if pr.binder == poly => true
+      case AppliedType(tycon, targs)         => mentionsPoly(tycon, poly) || targs.exists(mentionsPoly(_, poly))
+      case AndType(left, right)              => mentionsPoly(left, poly) || mentionsPoly(right, poly)
+      case OrType(left, right)               => mentionsPoly(left, poly) || mentionsPoly(right, poly)
+      case TypeBounds(lo, hi)                => mentionsPoly(lo, poly) || mentionsPoly(hi, poly)
+      case ByNameType(underlying)            => mentionsPoly(underlying, poly)
+      case AnnotatedType(underlying, _)      => mentionsPoly(underlying, poly)
+      case _                                 => false
+    }
+
+    def unifyPolyReturn(
+        pattern: TypeRepr,
+        target: TypeRepr,
+        poly: PolyType,
+        fixed: Map[Int, TypeRepr]
+    ): Option[Map[Int, TypeRepr]] = {
+      val solved = mutable.Map.empty[Int, TypeRepr]
+
+      def checkGround(t1: TypeRepr, t2: TypeRepr, variance: Int): Boolean =
+        if (variance == 1) t1 <:< t2
+        else if (variance == -1) t2 <:< t1
+        else t1 =:= t2
+
+      def unify(patRaw: TypeRepr, tgtRaw: TypeRepr, variance: Int): Boolean = {
+        val pat = patRaw.dealias
+        val tgt = tgtRaw.dealias
+        (pat, tgt) match {
+          case (AnnotatedType(pUnder, _), _)          => unify(pUnder, tgt, variance)
+          case (_, AnnotatedType(tUnder, _))          => unify(pat, tUnder, variance)
+          case (pr: ParamRef, _) if pr.binder == poly =>
+            val idx = pr.paramNum
+            fixed.get(idx) match {
+              case Some(fixedTpe) => checkGround(fixedTpe, tgt, variance)
+              case None           =>
+                solved.get(idx) match {
+                  case None =>
+                    solved(idx) = tgt
+                    true
+                  case Some(prev) if prev =:= tgt =>
+                    true
+                  case Some(prev) if variance == 1 =>
+                    if (tgt <:< prev) { solved(idx) = tgt; true }
+                    else prev <:< tgt
+                  case Some(prev) if variance == -1 =>
+                    if (prev <:< tgt) { solved(idx) = tgt; true }
+                    else tgt <:< prev
+                  case Some(_) =>
+                    false
+                }
+            }
+          case _ if !mentionsPoly(pat, poly) =>
+            checkGround(pat, tgt, variance)
+          case (AppliedType(pCon, pArgs), AppliedType(tCon, tArgs)) if pCon =:= tCon && pArgs.length == tArgs.length =>
+            pArgs.lazyZip(tArgs).lazyZip(typeParamVariances(pCon, pArgs.length)).forall { (pArg, tArg, childVar) =>
+              val combinedVar = if (variance == 0 || childVar == 0) 0 else variance * childVar
+              unify(pArg, tArg, combinedVar)
+            }
+          case (AppliedType(_, _), AppliedType(tCon, tArgs)) if variance == 1 && pat.derivesFrom(tCon.typeSymbol) =>
+            pat.baseType(tCon.typeSymbol).dealias match {
+              case AppliedType(bCon, bArgs) if bCon =:= tCon && bArgs.length == tArgs.length =>
+                bArgs.lazyZip(tArgs).lazyZip(typeParamVariances(tCon, tArgs.length)).forall { (bArg, tArg, childVar) =>
+                  val combinedVar = if (childVar == 0) 0 else childVar
+                  unify(bArg, tArg, combinedVar)
+                }
+              case _ => false
+            }
+          case _ =>
+            false
         }
       }
+
+      if (unify(pattern, target, variance = 1)) Some((fixed ++ solved).toMap) else None
+    }
+
+    def repeatedElemType(tpe: TypeRepr): Option[TypeRepr] = tpe.dealias match {
+      case AnnotatedType(AppliedType(con, List(elem)), annot)
+          if annot.tpe.typeSymbol.fullName == "scala.annotation.internal.Repeated" || con.typeSymbol == defn.RepeatedParamClass =>
+        Some(elem)
+      case AppliedType(con, List(elem)) if con.typeSymbol == defn.RepeatedParamClass =>
+        Some(elem)
+      case _ => None
+    }
+
+    def retypeDefaultedPolyCall(argTerm: Term, target: TypeRepr): Option[Term] = {
+      def peelOuter(t: Term): (Term, Term => Term) = t match {
+        case Inlined(call, bindings, body) =>
+          val (inner, wrap) = peelOuter(body)
+          (inner, x => Inlined(call, bindings, wrap(x)))
+        case Block(stats, expr) =>
+          val (inner, wrap) = peelOuter(expr)
+          (inner, x => Block(stats, wrap(x)))
+        case other => (other, identity)
+      }
+
+      @annotation.tailrec
+      def peelApplies(t: Term, acc: List[Apply] = Nil): Option[(TypeApply, List[Apply])] = t match {
+        case a @ Apply(fn, _) => peelApplies(fn, a :: acc)
+        case ta: TypeApply    => Some((ta, acc))
+        case _                => None
+      }
+
+      @annotation.tailrec
+      def peelMethodResult(t: TypeRepr, remainingApplies: Int): Option[TypeRepr] =
+        if (remainingApplies == 0) Some(t.widenByName)
+        else
+          t.dealias match {
+            case mt: MethodType => peelMethodResult(mt.resType, remainingApplies - 1)
+            case _              => None
+          }
+
+      def checkAndRebuildApplies(
+          curType: TypeRepr,
+          remainingApplies: List[Apply],
+          poly: PolyType,
+          solvedTypes: List[TypeRepr],
+          accArgs: List[List[Term]]
+      ): Option[(TypeRepr, List[List[Term]])] = remainingApplies match {
+        case Nil =>
+          Some((curType.widenByName, accArgs.reverse))
+        case origApply :: restApplies =>
+          curType.dealias match {
+            case mt: MethodType if mt.paramTypes.length == origApply.args.length =>
+              val expectedParamTypes             = mt.paramTypes.map(substitutePolyParams(_, poly, solvedTypes))
+              val newArgsOpt: Option[List[Term]] =
+                if (mt.isImplicit) {
+                  val searched = expectedParamTypes.map { pt =>
+                    Implicits.search(pt) match {
+                      case iss: ImplicitSearchSuccess => Some(iss.tree)
+                      case _                          => None
+                    }
+                  }
+                  if (searched.forall(_.isDefined)) Some(searched.flatten) else None
+                } else {
+                  val rebuilt = origApply.args.zip(expectedParamTypes).map { case (arg, expected) =>
+                    (arg, repeatedElemType(expected)) match {
+                      case (Typed(Repeated(elems, _), _), Some(elemType)) if elems.forall(_.tpe <:< elemType) =>
+                        Some(Typed(Repeated(elems, Inferred(elemType)), Inferred(expected)))
+                      case _ if arg.tpe <:< expected =>
+                        Some(arg)
+                      case _ =>
+                        None
+                    }
+                  }
+                  if (rebuilt.forall(_.isDefined)) Some(rebuilt.flatten) else None
+                }
+              newArgsOpt.flatMap { newArgs =>
+                checkAndRebuildApplies(mt.resType, restApplies, poly, solvedTypes, newArgs :: accArgs)
+              }
+            case _ => None
+          }
+      }
+
+      val (coreTerm, wrapOuter) = peelOuter(argTerm)
+      peelApplies(coreTerm).flatMap { case (ta @ TypeApply(fun, targs), applies) =>
+        val defaultedIndices = targs.zipWithIndex.collect { case (tpt, i) if isDefaultedTypeArg(tpt) => i }.toSet
+        if (defaultedIndices.isEmpty) None
+        else
+          fun.tpe.widen.dealias match {
+            case poly: PolyType if poly.paramBounds.length == targs.length =>
+              val fixed = targs.zipWithIndex.collect { case (tpt, i) if !defaultedIndices.contains(i) => i -> tpt.tpe }.toMap
+              peelMethodResult(poly.resType, applies.length).flatMap { retPattern =>
+                unifyPolyReturn(retPattern, target, poly, fixed).flatMap { bindings =>
+                  if (!defaultedIndices.exists(bindings.contains)) None
+                  else {
+                    val solvedTypes = (0 until targs.length).toList.map(i => bindings.getOrElse(i, targs(i).tpe))
+                    val boundsOk    = poly.paramBounds.zip(solvedTypes).forall { case (tb, arg) =>
+                      substitutePolyParams(tb, poly, solvedTypes) match {
+                        case TypeBounds(lo, hi) =>
+                          val effectiveHi = if (hi.typeSymbol.name == "<FromJavaObject>") TypeRepr.of[Any] else hi
+                          (lo <:< arg) && (arg <:< effectiveHi)
+                        case _ => false
+                      }
+                    }
+                    if (!boundsOk) None
+                    else
+                      checkAndRebuildApplies(poly.resType, applies, poly, solvedTypes, Nil).flatMap { case (resType, newArgsLists) =>
+                        val finalRes = substitutePolyParams(resType, poly, solvedTypes).widen.dealias
+                        if (!(finalRes <:< target)) None
+                        else {
+                          val newTa   = TypeApply.copy(ta)(fun, solvedTypes.map(Inferred(_)))
+                          val applied = applies.zip(newArgsLists).foldLeft[Term](newTa) { case (fn, (origApply, newArgs)) =>
+                            Apply.copy(origApply)(fn, newArgs)
+                          }
+                          val rebuilt = wrapOuter(applied)
+                          if (rebuilt.tpe.widen.dealias <:< target) Some(rebuilt) else None
+                        }
+                      }
+                  }
+                }
+              }
+            case _ => None
+          }
+      }
+    }
 
     val boxed: Map[String, TypeRepr] = Map(
       "scala.Byte"    -> TypeRepr.of[java.lang.Byte],
@@ -184,7 +437,10 @@ object WhenMacro {
                   else Select.unique(argTerm, "to" + prim.stripPrefix("scala.")).asExprOf[Any]
                 '{ $widened.asInstanceOf[tgt] }
               case None =>
-                applyImplicitConversionOrFallback[tgt](argTerm, argType, argWiden, pos)
+                retypeDefaultedPolyCall(argTerm, targetType) match {
+                  case Some(retyped) => retyped.asExprOf[tgt]
+                  case None          => applyImplicitConversionOrFallback[tgt](argTerm, argType, argWiden, pos)
+                }
             }
         }
 

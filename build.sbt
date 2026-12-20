@@ -30,6 +30,12 @@ def scala213PlusSourceDirectory(baseDir: File, sourceScope: String, scalaV: Stri
     case _                            => Seq.empty
   }
 
+// Java 17+ test sources. Java 11 CI must not compile them.
+def jvm17PlusTestSources(baseDir: File): Seq[File] =
+  if (java.lang.Runtime.version().feature() >= 17)
+    Seq(baseDir / "src" / "test" / "java17", baseDir / "src" / "test" / "scala17")
+  else Seq.empty
+
 lazy val commonSettings =
   Seq(
     organization := "org.mockito",
@@ -129,7 +135,10 @@ lazy val scalatest = (project in file("scalatest"))
     name := "mockito-scala-scalatest",
     commonSettings,
     publishSettings,
-    libraryDependencies += Dependencies.scalatest % "provided"
+    libraryDependencies += Dependencies.scalatest % "provided",
+    // Mixed compilation feeds .java files to scalac. Scala 2.12 cannot parse Java 17 sealed types.
+    Test / compileOrder := CompileOrder.JavaThenScala,
+    Test / unmanagedSourceDirectories ++= jvm17PlusTestSources(baseDirectory.value)
   )
 
 lazy val specs2 = (project in file("specs2"))
